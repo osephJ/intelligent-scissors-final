@@ -5,7 +5,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageOps, ImageTk
 
-from livewire import DEFAULT_WEIGHTS, Selection
+from livewire import DEFAULT_WEIGHTS, PathCooling, Selection
 
 
 class App:
@@ -13,12 +13,13 @@ class App:
         self.root = root
         root.title("智能剪刀 · Live-Wire")
         root.geometry("1080x740")
-        root.minsize(760, 520)
+        root.minsize(850, 690)
         self.selection = None
         self.preview = []
         self.cursor_point = None
         self.photo = None
         self.geometry = None
+        self.cooling = PathCooling()
 
         top = ttk.Frame(root, padding=(12, 9))
         top.pack(fill="x")
@@ -55,10 +56,24 @@ class App:
         ttk.Button(panel, text="默认组合", command=lambda: self.preset(DEFAULT_WEIGHTS)).pack(fill="x", pady=2)
         ttk.Button(panel, text="仅梯度幅值", command=lambda: self.preset((0, 0, 1))).pack(fill="x", pady=2)
 
-        ttk.Separator(panel).pack(fill="x", pady=13)
+        ttk.Separator(panel).pack(fill="x", pady=10)
+        self.cooling_enabled = tk.BooleanVar(value=False)
+        ttk.Checkbutton(panel, text="启用路径冷却", variable=self.cooling_enabled,
+                        command=self.apply_cooling).pack(anchor="w")
+        self.cooling_vars = []
+        for title, value in [("稳定时间 (ms)", 300), ("不同光标数", 3), ("最小片段 (px)", 16)]:
+            row = ttk.Frame(panel)
+            row.pack(fill="x", pady=2)
+            ttk.Label(row, text=title).pack(side="left")
+            variable = tk.StringVar(value=str(value))
+            ttk.Entry(row, textvariable=variable, width=7).pack(side="right")
+            self.cooling_vars.append(variable)
+        ttk.Button(panel, text="应用冷却参数", command=self.apply_cooling).pack(fill="x", pady=3)
+
+        ttk.Separator(panel).pack(fill="x", pady=9)
         ttk.Label(panel, text="操作方法", font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w")
         ttk.Label(panel, text="左键添加锚点\n移动鼠标预览边缘\n右键撤销上一步\n沿物体完整绕行后闭合", justify="left").pack(anchor="w", pady=7)
-        ttk.Label(panel, text="青色：已确认路径\n黄色：正在预览\n白点：人工锚点", justify="left", foreground="#475569").pack(anchor="w", pady=5)
+        ttk.Label(panel, text="青色：已确认路径\n黄色：正在预览\n白点：人工锚点 / 橙点：自动锚点", justify="left", foreground="#475569").pack(anchor="w", pady=5)
         self.info = tk.StringVar(value="尚未载入图片")
         ttk.Label(panel, textvariable=self.info, justify="left").pack(anchor="w", pady=12)
         self.status = tk.StringVar(value="打开一张图片开始选取边缘。")
@@ -78,6 +93,7 @@ class App:
         for variable, value in zip(self.weight_vars, self.selection.weights):
             variable.set(f"{value:g}")
         self.preview, self.cursor_point = [], None
+        self.cooling.reset()
         self.draw_image()
         self.update_info()
         self.status.set("左键点击目标边缘，设置起始锚点。")
@@ -132,7 +148,8 @@ class App:
         self.draw_path(self.preview, "#ffd75a", 2)
         for point, kind in self.selection.anchors:
             x, y = self.canvas_point(point)
-            self.canvas.create_oval(x-3.5, y-3.5, x+3.5, y+3.5, fill="white", outline="#172b38", width=1, tags="overlay")
+            color = "#ff963e" if kind == "auto" else "white"
+            self.canvas.create_oval(x-3.5, y-3.5, x+3.5, y+3.5, fill=color, outline="#172b38", width=1, tags="overlay")
 
     def mouse_move(self, event):
         point = self.image_point(event.x, event.y)
@@ -140,10 +157,16 @@ class App:
             return
         self.cursor_point = point
         self.preview = self.selection.preview(point) if point is not None else []
+        if self.cooling_enabled.get():
+            automatic = self.cooling.observe(self.preview)
+            if automatic is not None:
+                self.perform(lambda: self.selection.add_anchor(automatic, "auto"), "稳定片段已自动固定。")
+                return
         self.draw_overlay()
 
     def clear_preview(self, event=None):
         self.cursor_point, self.preview = None, []
+        self.cooling.reset()
         self.draw_overlay()
 
     def mouse_click(self, event):
@@ -158,7 +181,9 @@ class App:
         width, height = self.selection.image.size
         tree = self.selection.tree
         time = f"{tree.seconds * 1000:.1f} ms" if tree is not None else "—"
-        self.info.set(f"图片 {width} × {height}\n锚点 {len(self.selection.anchors)}\n路径树 {time}\n"
+        manual = sum(kind == "manual" for _, kind in self.selection.anchors)
+        auto = sum(kind == "auto" for _, kind in self.selection.anchors)
+        self.info.set(f"图片 {width} × {height}\n人工锚点 {manual} / 自动 {auto}\n路径树 {time}\n"
                       + ("已闭合" if self.selection.closed else "选取中"))
 
     def perform(self, action, message):
@@ -170,6 +195,7 @@ class App:
         try:
             action()
             self.preview, self.cursor_point = [], None
+            self.cooling.reset()
             self.status.set(message)
         except ValueError as error:
             self.status.set(str(error))
@@ -198,6 +224,14 @@ class App:
         for variable, weight in zip(self.weight_vars, weights):
             variable.set(str(weight))
         self.apply_weights()
+
+    def apply_cooling(self):
+        try:
+            self.cooling = PathCooling(*(int(var.get()) for var in self.cooling_vars))
+            self.status.set("路径冷却已启用。" if self.cooling_enabled.get() else "路径冷却已关闭。")
+        except ValueError as error:
+            self.cooling_enabled.set(False)
+            self.status.set(str(error))
 
 
 if __name__ == "__main__":

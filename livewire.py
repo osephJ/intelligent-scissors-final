@@ -175,6 +175,48 @@ class PathTree:
         return path
 
 
+class PathCooling:
+    """Track the unchanged prefix of paths from distinct cursor positions."""
+
+    def __init__(self, hold_ms=300, min_positions=3, min_length=16, tail=8):
+        if hold_ms < 0 or min_positions < 2 or min_length < 2 or tail < 1:
+            raise ValueError("冷却参数无效：时间非负，重合次数和片段长度至少为 2。")
+        self.hold_ms = hold_ms
+        self.min_positions = min_positions
+        self.min_length = min_length
+        self.tail = tail
+        self.reset()
+
+    def reset(self):
+        self.path = []
+        self.since = []
+        self.positions = []
+
+    def observe(self, path, now=None):
+        """Return the farthest stable prefix endpoint, or None."""
+        if not path:
+            self.reset()
+            return None
+        now = perf_counter() if now is None else now
+        common = 0
+        for previous, current in zip(self.path, path):
+            if previous != current:
+                break
+            common += 1
+        cursor = path[-1]
+        self.since = self.since[:common] + [now] * (len(path) - common)
+        self.positions = self.positions[:common] + [{cursor} for _ in path[common:]]
+        for positions in self.positions[:common]:
+            positions.add(cursor)
+        self.path = list(path)
+        # Keep an unfrozen tail next to the cursor, where the path is unstable.
+        for i in range(len(path) - 1 - self.tail, self.min_length - 1, -1):
+            age_ms = (now - self.since[i]) * 1000
+            if age_ms >= self.hold_ms and len(self.positions[i]) >= self.min_positions:
+                return path[i]
+        return None
+
+
 @dataclass
 class Segment:
     path: list
