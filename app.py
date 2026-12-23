@@ -5,7 +5,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageOps, ImageTk
 
-from livewire import DEFAULT_WEIGHTS, PathCooling, Selection
+from livewire import DEFAULT_WEIGHTS, PathCooling, Selection, load_project, save_project
 
 
 class App:
@@ -13,7 +13,7 @@ class App:
         self.root = root
         root.title("智能剪刀 · Live-Wire")
         root.geometry("1080x740")
-        root.minsize(850, 690)
+        root.minsize(850, 720)
         self.selection = None
         self.preview = []
         self.cursor_point = None
@@ -24,7 +24,8 @@ class App:
         top = ttk.Frame(root, padding=(12, 9))
         top.pack(fill="x")
         ttk.Label(top, text="智能剪刀", font=("Microsoft YaHei UI", 17, "bold")).pack(side="left", padx=(0, 20))
-        for label, command in [("打开图片", self.open_image), ("撤销", self.undo),
+        for label, command in [("打开图片", self.open_image), ("打开项目", self.open_project),
+                               ("保存项目", self.save_project), ("撤销", self.undo),
                                ("重置", self.reset), ("闭合轮廓", self.close_contour)]:
             ttk.Button(top, text=label, command=command).pack(side="left", padx=3)
 
@@ -75,9 +76,9 @@ class App:
         ttk.Label(panel, text="左键添加锚点\n移动鼠标预览边缘\n右键撤销上一步\n沿物体完整绕行后闭合", justify="left").pack(anchor="w", pady=7)
         ttk.Label(panel, text="青色：已确认路径\n黄色：正在预览\n白点：人工锚点 / 橙点：自动锚点", justify="left", foreground="#475569").pack(anchor="w", pady=5)
         self.info = tk.StringVar(value="尚未载入图片")
-        ttk.Label(panel, textvariable=self.info, justify="left").pack(anchor="w", pady=12)
+        ttk.Label(panel, textvariable=self.info, justify="left").pack(anchor="w", pady=5)
         self.status = tk.StringVar(value="打开一张图片开始选取边缘。")
-        ttk.Label(root, textvariable=self.status, padding=(12, 6)).pack(fill="x", side="bottom")
+        ttk.Label(root, textvariable=self.status, padding=(12, 6)).pack(fill="x", side="bottom", before=content)
 
     def open_image(self):
         filename = filedialog.askopenfilename(title="打开图片", filetypes=[("图像文件", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff"), ("所有文件", "*.*")])
@@ -89,14 +90,43 @@ class App:
                 messagebox.showerror("打开失败", str(error))
 
     def set_image(self, image):
-        self.selection = Selection(image)
+        self.set_selection(Selection(image))
+        self.status.set("左键点击目标边缘，设置起始锚点。")
+
+    def set_selection(self, selection):
+        self.selection = selection
         for variable, value in zip(self.weight_vars, self.selection.weights):
             variable.set(f"{value:g}")
         self.preview, self.cursor_point = [], None
         self.cooling.reset()
         self.draw_image()
         self.update_info()
-        self.status.set("左键点击目标边缘，设置起始锚点。")
+
+    def open_project(self):
+        filename = filedialog.askopenfilename(title="打开项目", filetypes=[("JSON 项目", "*.json")])
+        if filename:
+            try:
+                selection, cooling, enabled = load_project(filename)
+                self.cooling = cooling
+                self.cooling_enabled.set(enabled)
+                for variable, value in zip(self.cooling_vars, (cooling.hold_ms, cooling.min_positions, cooling.min_length)):
+                    variable.set(str(value))
+                self.set_selection(selection)
+                self.status.set("已载入项目并恢复轮廓。")
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                messagebox.showerror("打开项目失败", str(error))
+
+    def save_project(self):
+        if self.selection is None:
+            return
+        filename = filedialog.asksaveasfilename(title="保存项目", defaultextension=".json",
+                                                filetypes=[("JSON 项目", "*.json")])
+        if filename:
+            try:
+                save_project(self.selection, filename, self.cooling, self.cooling_enabled.get())
+                self.status.set("已保存项目、原图、轮廓叠加图" + ("和二值蒙版。" if self.selection.closed else "。"))
+            except OSError as error:
+                messagebox.showerror("保存失败", str(error))
 
     def draw_image(self):
         self.canvas.delete("all")
@@ -183,8 +213,8 @@ class App:
         time = f"{tree.seconds * 1000:.1f} ms" if tree is not None else "—"
         manual = sum(kind == "manual" for _, kind in self.selection.anchors)
         auto = sum(kind == "auto" for _, kind in self.selection.anchors)
-        self.info.set(f"图片 {width} × {height}\n人工锚点 {manual} / 自动 {auto}\n路径树 {time}\n"
-                      + ("已闭合" if self.selection.closed else "选取中"))
+        state = "已闭合" if self.selection.closed else "选取中"
+        self.info.set(f"图片 {width} × {height}\n人工锚点 {manual} / 自动 {auto}\n{state}  路径树 {time}")
 
     def perform(self, action, message):
         if self.selection is None:

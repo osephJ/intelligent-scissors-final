@@ -1,9 +1,11 @@
 """Intelligent Scissors: image features and directed pixel costs."""
 
 import math
+import json
 from array import array
 from dataclasses import dataclass
 from heapq import heappop, heappush
+from pathlib import Path
 from time import perf_counter
 
 import numpy as np
@@ -187,6 +189,11 @@ class PathCooling:
         self.tail = tail
         self.reset()
 
+    @property
+    def settings(self):
+        return dict(hold_ms=self.hold_ms, min_positions=self.min_positions,
+                    min_length=self.min_length, tail=self.tail)
+
     def reset(self):
         self.path = []
         self.since = []
@@ -319,3 +326,78 @@ class Selection:
         mask = Image.new("L", self.image.size, 0)
         ImageDraw.Draw(mask).polygon(self.contour, fill=255)
         return mask
+
+    def overlay(self):
+        image = self.image.copy()
+        if self.closed:
+            tint = Image.blend(image, Image.new("RGB", image.size, "#36d3ca"), 0.22)
+            image = Image.composite(tint, image, self.mask())
+        draw = ImageDraw.Draw(image)
+        if len(self.contour) >= 2:
+            draw.line(self.contour, fill="#00e8dc", width=2)
+        for (x, y), kind in self.anchors:
+            color = "#ff963e" if kind == "auto" else "white"
+            draw.ellipse((x-3, y-3, x+3, y+3), fill=color, outline="#20313b")
+        return image
+
+    def replay_matches(self):
+        """Regenerate each confirmed path using its original anchor and weights."""
+        for segment in self.segments:
+            graph = PixelGraph(self.features, segment.weights)
+            if graph.search(segment.path[0]).trace(segment.path[-1]) != segment.path:
+                return False
+        return True
+
+
+def save_project(selection, filename, cooling=None, enabled=False):
+    """Save a portable JSON file and the adjacent original/result PNGs."""
+    filename = Path(filename)
+    filename.parent.mkdir(parents=True, exist_ok=True)
+    source = filename.with_name(filename.stem + "_original.png")
+    overlay = filename.with_name(filename.stem + "_overlay.png")
+    mask = filename.with_name(filename.stem + "_mask.png")
+    selection.image.save(source)
+    selection.overlay().save(overlay)
+    if selection.closed:
+        selection.mask().save(mask)
+    data = dict(version=1, image=source.name, overlay=overlay.name,
+                mask=mask.name if selection.closed else None,
+                weights=selection.weights, start=selection.start,
+                closed=selection.closed, anchors=selection.anchors,
+                segments=[dict(path=s.path, weights=s.weights, kind=s.kind) for s in selection.segments],
+                cooling=(cooling or PathCooling()).settings, cooling_enabled=bool(enabled))
+    filename.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def load_project(filename):
+    filename = Path(filename)
+    data = json.loads(filename.read_text(encoding="utf-8"))
+    if data.get("version") != 1 or Path(data["image"]).name != data["image"]:
+        raise ValueError("无法识别项目文件。")
+    with Image.open(filename.parent / data["image"]) as image:
+        selection = Selection(image, data["weights"])
+
+    def point(values):
+        if len(values) != 2 or not all(type(value) is int for value in values):
+            raise ValueError("项目包含无效坐标。")
+        result = tuple(values)
+        selection.graph.index(result)
+        return result
+
+    selection.start = point(data["start"]) if data["start"] is not None else None
+    for entry in data["segments"]:
+        path = [point(values) for values in entry["path"]]
+        kind = entry["kind"]
+        if (selection.closed or kind not in ("manual", "auto", "close") or len(path) < 2
+                or path[0] != selection.active_anchor
+                or any(max(abs(a[0]-b[0]), abs(a[1]-b[1])) != 1 for a, b in zip(path, path[1:]))):
+            raise ValueError("项目包含无效的轮廓片段。")
+        if kind == "close":
+            if path[-1] != selection.start:
+                raise ValueError("项目中的闭合片段无效。")
+            selection.closed = True
+        selection.segments.append(Segment(path, normalize_weights(entry["weights"]), kind))
+    if selection.closed != data["closed"]:
+        raise ValueError("项目闭合状态不一致。")
+    selection.rebuild()
+    return selection, PathCooling(**data["cooling"]), bool(data["cooling_enabled"])
