@@ -2,10 +2,12 @@
 
 import math
 from array import array
+from dataclasses import dataclass
 from heapq import heappop, heappush
 from time import perf_counter
 
 import numpy as np
+from PIL import Image, ImageDraw
 
 
 # (x, y), with y increasing down the image.
@@ -171,3 +173,107 @@ class PathTree:
         path.append(self.graph.point(self.start))
         path.reverse()
         return path
+
+
+@dataclass
+class Segment:
+    path: list
+    weights: tuple
+    kind: str  # manual, auto, or close
+
+
+class Selection:
+    """One contour, its confirmed segments, and the current seed's path tree."""
+
+    def __init__(self, image, weights=DEFAULT_WEIGHTS):
+        self.image = image.convert("RGB")
+        gray = np.asarray(self.image.convert("L"), dtype=np.float64) / 255
+        self.features = EdgeFeatures(gray)
+        self.weights = normalize_weights(weights)
+        self.graph = PixelGraph(self.features, self.weights)
+        self.search_times = []
+        self.reset()
+
+    @property
+    def anchors(self):
+        if self.start is None:
+            return []
+        return [(self.start, "manual")] + [(s.path[-1], s.kind) for s in self.segments if s.kind != "close"]
+
+    @property
+    def active_anchor(self):
+        return self.anchors[-1][0] if self.start is not None else None
+
+    @property
+    def contour(self):
+        points = [] if self.start is None else [self.start]
+        for segment in self.segments:
+            points.extend(segment.path[1:])
+        return points
+
+    def rebuild(self):
+        self.tree = None
+        if self.start is not None and not self.closed:
+            self.tree = self.graph.search(self.active_anchor)
+            self.search_times.append(self.tree.seconds)
+
+    def set_weights(self, weights):
+        values = normalize_weights(weights)
+        if values != self.weights:
+            self.weights = values
+            self.graph = PixelGraph(self.features, values)
+            self.rebuild()
+
+    def preview(self, point):
+        return self.tree.trace(point) if self.tree is not None else []
+
+    def add_anchor(self, point, kind="manual"):
+        if self.closed:
+            raise ValueError("请先撤销闭合或重置轮廓。")
+        self.graph.index(point)
+        if self.start is None:
+            self.start = point
+        elif point == self.active_anchor:
+            return False
+        else:
+            self.segments.append(Segment(self.preview(point), self.weights, kind))
+        self.rebuild()
+        return True
+
+    def close(self):
+        if self.closed:
+            return
+        if len(self.anchors) < 2:
+            raise ValueError("至少需要两个不同的锚点。")
+        path = self.preview(self.start)
+        points = self.contour + path[1:]
+        area2 = sum(a[0] * b[1] - a[1] * b[0] for a, b in zip(points, points[1:]))
+        if abs(area2) < 2:
+            raise ValueError("闭合路径重合或面积太小，请沿另一侧添加锚点。")
+        self.segments.append(Segment(path, self.weights, "close"))
+        self.closed = True
+        self.tree = None
+
+    def undo(self):
+        if self.segments:
+            self.segments.pop()
+            self.closed = False
+        elif self.start is not None:
+            self.start = None
+        else:
+            return False
+        self.rebuild()
+        return True
+
+    def reset(self):
+        self.start = None
+        self.segments = []
+        self.closed = False
+        self.tree = None
+
+    def mask(self):
+        if not self.closed:
+            raise ValueError("请先闭合轮廓。")
+        mask = Image.new("L", self.image.size, 0)
+        ImageDraw.Draw(mask).polygon(self.contour, fill=255)
+        return mask
