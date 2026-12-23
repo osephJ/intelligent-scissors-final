@@ -1,6 +1,9 @@
 """Intelligent Scissors: image features and directed pixel costs."""
 
 import math
+from array import array
+from heapq import heappop, heappush
+from time import perf_counter
 
 import numpy as np
 
@@ -98,3 +101,73 @@ class EdgeFeatures:
                 + wg * scale * self.magnitude_cost[q]
             )
         return costs
+
+
+class PixelGraph:
+    """Eight-connected directed graph stored as a padded array of link costs."""
+
+    def __init__(self, features, weights=DEFAULT_WEIGHTS):
+        self.width, self.height = features.width, features.height
+        self.stride = self.width + 2
+        self.size = (self.height + 2) * self.stride
+        self.offsets = tuple(dy * self.stride + dx for dx, dy in DIRECTIONS)
+        self.weights = normalize_weights(weights)
+        # A flat float array is compact and returns Python numbers in the search.
+        self.costs = array("f")
+        self.costs.frombytes(features.link_costs(self.weights).tobytes())
+
+    def index(self, point):
+        x, y = point
+        if not (0 <= x < self.width and 0 <= y < self.height):
+            raise ValueError("Point is outside the image.")
+        return (y + 1) * self.stride + x + 1
+
+    def point(self, index):
+        y, x = divmod(index, self.stride)
+        return x - 1, y - 1
+
+    def search(self, seed):
+        """Single-source Dijkstra; no library shortest-path implementation."""
+        began = perf_counter()
+        start = self.index(seed)
+        distances = [math.inf] * self.size
+        previous = [-1] * self.size
+        distances[start] = 0.0
+        queue = [(0.0, start)]
+        offsets, costs = self.offsets, self.costs
+
+        while queue:
+            distance, p = heappop(queue)
+            if distance != distances[p]:
+                continue  # An improved entry has already superseded this one.
+            for direction, offset in enumerate(offsets):
+                q = p + offset
+                candidate = distance + costs[p * 8 + direction]
+                if candidate < distances[q]:
+                    distances[q] = candidate
+                    previous[q] = p
+                    heappush(queue, (candidate, q))
+
+        return PathTree(self, start, distances, previous, perf_counter() - began)
+
+
+class PathTree:
+    def __init__(self, graph, start, distances, previous, seconds):
+        self.graph = graph
+        self.start = start
+        self.distances = distances
+        self.previous = previous
+        self.seconds = seconds
+
+    def trace(self, target):
+        """Backtrack from an arbitrary cursor to the fixed seed, then reverse."""
+        index = self.graph.index(target)
+        if not math.isfinite(self.distances[index]):
+            return []
+        path = []
+        while index != self.start:
+            path.append(self.graph.point(index))
+            index = self.previous[index]
+        path.append(self.graph.point(self.start))
+        path.reverse()
+        return path
