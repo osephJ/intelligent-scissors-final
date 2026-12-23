@@ -62,7 +62,7 @@ class App:
         ttk.Checkbutton(panel, text="启用路径冷却", variable=self.cooling_enabled,
                         command=self.apply_cooling).pack(anchor="w")
         self.cooling_vars = []
-        for title, value in [("稳定时间 (ms)", 300), ("不同光标数", 3), ("最小片段 (px)", 16)]:
+        for title, value in [("稳定时间 (ms)", 300), ("不同光标数", 3), ("最小片段 (步)", 16)]:
             row = ttk.Frame(panel)
             row.pack(fill="x", pady=2)
             ttk.Label(row, text=title).pack(side="left")
